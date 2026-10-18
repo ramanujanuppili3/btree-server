@@ -261,7 +261,7 @@ app.get('/api/btree/nested', async (req, res) => {
   const session = driver.session();
 
   try {
-    const rootId = req.query.rootId || 'node_48';
+    const rootId = req.query.rootId || 'node_49';
 
     const result = await session.run(
       `
@@ -354,6 +354,166 @@ app.get('/api/btree/nested', async (req, res) => {
   }
 });
 
+/**
+ * POST /api/btree/:parentId/delete-child
+ * body: { side: 'left' | 'right' }
+ *
+ * Extensive logging added for all decision points.
+ */
+app.post('/api/btree/:parentId/delete-child', async (req, res) => {
+  const requestIp = req.ip || req.headers['x-forwarded-for'] || req.connection.remoteAddress;
+  const parentId = req.params.parentId;
+  const sideRaw = req.body && req.body.side;
+  const side = typeof sideRaw === 'string' ? sideRaw.toLowerCase() : undefined;
+
+  console.log('--- DELETE-CHILD request START -------------------------------------');
+  console.log('Incoming request to /api/btree/%s/delete-child from IP=%s', parentId, requestIp);
+  console.log('Request body:', JSON.stringify(req.body));
+
+  if (!parentId) {
+    console.warn('Validation failed: missing parentId in URL');
+    console.log('--- DELETE-CHILD request END (bad request) ------------------------');
+    return res.status(400).json({ success: false, error: 'parentId is required in the URL' });
+  }
+
+  if (side !== 'left' && side !== 'right') {
+    console.warn('Validation failed: invalid side value:', sideRaw);
+    console.log('--- DELETE-CHILD request END (bad request) ------------------------');
+    return res.status(400).json({ success: false, error: 'body.side must be "left" or "right"' });
+  }
+
+  console.log('Validated params: parentId=%s, side=%s', parentId, side);
+
+  const session = driver.session();
+  const rel = side === 'left' ? 'LEFT' : 'RIGHT';
+
+  try {
+    console.log('Fetching immediate child and grandchild presence for parentId=%s rel=%s', parentId, rel);
+
+    // Fetch the immediate child and whether it has left/right children
+    const fetchQ = `
+     MATCH (root:TreeNode {id: $parentId})-[r:LEFT]->(child)
+      OPTIONAL MATCH (child)-[:LEFT]->(l)
+      OPTIONAL MATCH (child)-[:RIGHT]->(ri)
+      RETURN child.id AS childId, l IS NOT NULL AS hasLeft, ri IS NOT NULL AS hasRight
+      LIMIT 1
+    `;
+
+    const fetchRes = await session.run(fetchQ, { parentId });
+    console.log('Fetch query executed. records:', fetchRes.records.length);
+
+    if (fetchRes.records.length === 0) {
+      console.info('No immediate child found for parentId=%s on side=%s', parentId, side);
+      console.log('--- DELETE-CHILD request END (no child) ---------------------------');
+      await session.close();
+      return res.status(404).json({ success: false, error: 'Parent has no immediate child on that side' });
+    }
+
+    const record = fetchRes.records[0];
+    const childId = record.get('childId');
+    const hasLeft = !!record.get('hasLeft');
+    const hasRight = !!record.get('hasRight');
+
+    console.log('Immediate child found: childId=%s, hasLeft=%s, hasRight=%s', childId, hasLeft, hasRight);
+
+    // Begin a transaction for the modification steps
+    const tx = session.beginTransaction();
+    console.log('Transaction started');
+
+    if (!hasLeft && !hasRight) {
+      console.log('Branch: child has NO grandchildren -> delete child node');
+      const q = `
+        MATCH (parent:TreeNode {id:$parentId})-[r:${rel}]->(child {id:$childId})
+        DELETE r
+        DETACH DELETE child
+      `;
+      const result = await tx.run(q, { parentId, childId });
+      console.log('Executed delete-no-grandchildren query, summary:', result.summary.counters.toString());
+    } else if (hasLeft && !hasRight) {
+      console.log('Branch: child has ONLY LEFT grandchild -> promote left grandchild');
+      const q = `
+        MATCH (parent:TreeNode {id:$parentId})-[r:${rel}]->(child:TreeNode {id:$childId})-[:LEFT]->(l)
+        DELETE r
+        MERGE (parent)-[:${rel}]->(l)
+        WITH child
+        DETACH DELETE child
+      `;
+      const result = await tx.run(q, { parentId, childId });
+      console.log('Executed promote-left query, summary:', result.summary.counters.toString());
+    } else if (!hasLeft && hasRight) {
+      console.log('Branch: child has ONLY RIGHT grandchild -> promote right grandchild');
+      const q = `
+        MATCH (parent:TreeNode {id:$parentId})-[r:${rel}]->(child:TreeNode {id:$childId})-[:RIGHT]->(ri)
+        DELETE r
+        MERGE (parent)-[:${rel}]->(ri)
+        WITH child
+        DETACH DELETE child
+      `;
+      const result = await tx.run(q, { parentId, childId });
+      console.log('Executed promote-right query, summary:', result.summary.counters.toString());
+    } else {
+      console.log('Branch: child has BOTH grandchildren -> complex reattach for side=%s', side);
+
+      if (side === 'left') {
+        console.log('Left-deletion semantics: promote left subtree and attach right subtree at far right');
+        const q = `
+          MATCH (parent:TreeNode {id:$parentId})-[r:LEFT]->(child:TreeNode {id:$childId})
+          MATCH (child)-[:LEFT]->(l)
+          MATCH (child)-[:RIGHT]->(ri)
+          DELETE r
+          MERGE (parent)-[:LEFT]->(l)
+          WITH l, ri
+          MATCH (l)-[:RIGHT*0..]->(rightmost)
+          WHERE NOT (rightmost)-[:RIGHT]->()
+          MERGE (rightmost)-[:RIGHT]->(ri)
+          WITH child
+          DETACH DELETE child
+        `;
+        const result = await tx.run(q, { parentId, childId });
+        console.log('Executed both-grandchildren-left query, summary:', result.summary.counters.toString());
+      } else {
+        console.log('Right-deletion semantics: promote right subtree and attach left subtree at far left');
+        const q = `
+          MATCH (parent:TreeNode {id:$parentId})-[r:RIGHT]->(child:TreeNode {id:$childId})
+          MATCH (child)-[:LEFT]->(l)
+          MATCH (child)-[:RIGHT]->(ri)
+          DELETE r
+          MERGE (parent)-[:RIGHT]->(ri)
+          WITH ri, l
+          MATCH (ri)-[:LEFT*0..]->(leftmost)
+          WHERE NOT (leftmost)-[:LEFT]->()
+          MERGE (leftmost)-[:LEFT]->(l)
+          WITH child
+          DETACH DELETE child
+        `;
+        const result = await tx.run(q, { parentId, childId });
+        console.log('Executed both-grandchildren-right query, summary:', result.summary.counters.toString());
+      }
+    }
+
+    // Commit transaction
+    await tx.commit();
+    console.log('Transaction committed successfully');
+
+    // Close session
+    await session.close();
+    console.log('Session closed');
+
+    console.log('--- DELETE-CHILD request END (success) ----------------------------');
+    return res.json({ success: true, parentId, side, childId });
+  } catch (err) {
+    // Attempt to close session in error path
+    try {
+      console.error('Error during delete-child operation:', err && err.stack ? err.stack : err);
+      await session.close();
+      console.log('Session closed after error');
+    } catch (closeErr) {
+      console.error('Failed to close Neo4j session after error:', closeErr && closeErr.stack ? closeErr.stack : closeErr);
+    }
+    console.log('--- DELETE-CHILD request END (error) ------------------------------');
+    return res.status(500).json({ success: false, error: err.message || 'Internal server error' });
+  }
+});
 
 app.listen(PORT, () => {
   console.log(`✓ btree-server running on http://localhost:${PORT}`);
