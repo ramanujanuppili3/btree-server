@@ -386,35 +386,121 @@ app.post('/api/btree/:parentId/delete-child', async (req, res) => {
 
   const session = driver.session();
   const rel = side === 'left' ? 'LEFT' : 'RIGHT';
-
   try {
-    console.log('Fetching immediate child and grandchild presence for parentId=%s rel=%s', parentId, rel);
+    console.log('Running nested-style lookup to match /api/btree/nested');
 
-    // Fetch the immediate child and whether it has left/right children
-    const fetchQ = `
-     MATCH (root:TreeNode {id: $parentId})-[r:LEFT]->(child)
-      OPTIONAL MATCH (child)-[:LEFT]->(l)
-      OPTIONAL MATCH (child)-[:RIGHT]->(ri)
-      RETURN child.id AS childId, l IS NOT NULL AS hasLeft, ri IS NOT NULL AS hasRight
-      LIMIT 1
+    const nestedFetchQ = `
+      MATCH (root:TreeNode {id: $parentId})
+      OPTIONAL MATCH (root)-[:LEFT|RIGHT*0..]->(node:TreeNode)
+      WITH collect(DISTINCT node) AS nodes
+
+      UNWIND nodes AS parent
+      OPTIONAL MATCH (parent)-[relationship:LEFT|RIGHT]->(child:TreeNode)
+
+      RETURN nodes,
+             collect({
+               parentId: parent.id,
+               relationshipType: type(relationship),
+               childId: child.id,
+               childIndex: child.index
+             }) AS edges
     `;
 
-    const fetchRes = await session.run(fetchQ, { parentId });
-    console.log('Fetch query executed. records:', fetchRes.records.length);
+    const nestedRes = await session.run(nestedFetchQ, { parentId });
+    console.log('nested lookup records:', nestedRes.records.length);
 
-    if (fetchRes.records.length === 0) {
-      console.info('No immediate child found for parentId=%s on side=%s', parentId, side);
-      console.log('--- DELETE-CHILD request END (no child) ---------------------------');
+    if (nestedRes.records.length === 0) {
       await session.close();
-      return res.status(404).json({ success: false, error: 'Parent has no immediate child on that side' });
+      return res.status(404).json({ success: false, error: 'Parent not found' });
     }
 
-    const record = fetchRes.records[0];
-    const childId = record.get('childId');
-    const hasLeft = !!record.get('hasLeft');
-    const hasRight = !!record.get('hasRight');
+    const record = nestedRes.records[0];
+    const nodes = record.get('nodes') || [];
+    const edges = record.get('edges') || [];
 
-    console.log('Immediate child found: childId=%s, hasLeft=%s, hasRight=%s', childId, hasLeft, hasRight);
+    const nodeMap = new Map();
+
+    nodes.filter(n => n !== null).forEach(n => {
+      const id = n.properties.id;
+      const value = n.properties.value;
+      const index = n.properties.index;
+
+      nodeMap.set(id, {
+        value,
+        nodeId: id,
+        index,
+        left: null,
+        right: null
+      });
+    });
+
+    edges.filter(e => e && e.childId).forEach(e => {
+      const parent = nodeMap.get(e.parentId);
+      const child = nodeMap.get(e.childId);
+
+      if (!parent || !child) return;
+
+      if (e.relationshipType === 'LEFT') parent.left = child;
+      if (e.relationshipType === 'RIGHT') parent.right = child;
+    });
+
+    const parentNode = nodeMap.get(parentId);
+    if (!parentNode) {
+      await session.close();
+      return res.status(404).json({ success: false, error: 'Parent not found in nested map' });
+    }
+
+    const chosenChild = side === 'left' ? parentNode.left : parentNode.right;
+    if (!chosenChild) {
+      await session.close();
+      return res.status(404).json({ success: false, error: `Parent has no immediate ${side} child` });
+    }
+
+    const childId = chosenChild.nodeId;
+
+    const relRes = await session.run(
+      `MATCH (p:TreeNode {id:$parentId})-[r]->(c:TreeNode {id:$childId})
+       RETURN type(r) AS relType LIMIT 1`,
+      { parentId, childId }
+    );
+
+    const actualRel = relRes.records.length > 0 ? relRes.records[0].get('relType') : rel;
+
+    console.log('Chosen child from nested tree:', { parentId, side, childId, actualRel });
+
+    let hasLeft = false;
+    let hasRight = false;
+
+    const childCheck = await session.run(
+      `MATCH (c:TreeNode {id:$childId})
+       OPTIONAL MATCH (c)-[:LEFT]->(:TreeNode)
+       OPTIONAL MATCH (c)-[:RIGHT]->(:TreeNode)
+       RETURN EXISTS((c)-[:LEFT]->(:TreeNode)) AS hasLeft,
+              EXISTS((c)-[:RIGHT]->(:TreeNode)) AS hasRight`,
+      { childId }
+    );
+
+    if (childCheck.records.length > 0) {
+      hasLeft = !!childCheck.records[0].get('hasLeft');
+      hasRight = !!childCheck.records[0].get('hasRight');
+    }
+
+    // then continue with your delete/reparent logic using childId/hasLeft/hasRight
+
+console.log('Immediate child chosen: childId=%s, actualRel=%s, hasLeft=%s, hasRight=%s', childId, actualRel, hasLeft, hasRight);
+
+// Then continue with the transaction logic using childId, hasLeft, hasRight.
+// Important: when deleting the relationship, match the actual relationship type that exists:
+//
+// Example for delete-no-grandchildren branch (use parameterized type check):
+//
+// MATCH (parent:TreeNode {id:$parentId})-[r]->(child:TreeNode {id:$childId})
+// WHERE type(r) = $actualRel
+// DELETE r
+// DETACH DELETE child
+//
+// And when promoting a grandchild, create the new relationship using the intended side (LEFT or RIGHT),
+// e.g., MERGE (parent)-[:LEFT]->(l) if side === 'left'
 
     // Begin a transaction for the modification steps
     const tx = session.beginTransaction();
@@ -462,7 +548,7 @@ app.post('/api/btree/:parentId/delete-child', async (req, res) => {
           MATCH (child)-[:RIGHT]->(ri)
           DELETE r
           MERGE (parent)-[:LEFT]->(l)
-          WITH l, ri
+          WITH l, ri, child
           MATCH (l)-[:RIGHT*0..]->(rightmost)
           WHERE NOT (rightmost)-[:RIGHT]->()
           MERGE (rightmost)-[:RIGHT]->(ri)
@@ -479,7 +565,7 @@ app.post('/api/btree/:parentId/delete-child', async (req, res) => {
           MATCH (child)-[:RIGHT]->(ri)
           DELETE r
           MERGE (parent)-[:RIGHT]->(ri)
-          WITH ri, l
+          WITH ri, l, child
           MATCH (ri)-[:LEFT*0..]->(leftmost)
           WHERE NOT (leftmost)-[:LEFT]->()
           MERGE (leftmost)-[:LEFT]->(l)
