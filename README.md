@@ -7,8 +7,8 @@ This README documents the B-tree UI's expected behavior and the backend API cont
 No frontend screenshots are present in this repository, so real UI screenshots cannot be embedded yet. Add screenshots captured from the running frontend under `docs/screenshots/` and link them here, for example:
 
 ```md
-![B-tree overview](docs/screenshots/btree-overview.png)
-![Node editing](docs/screenshots/node-editing.png)
+<img width="2930" height="1238" alt="image" src="https://github.com/user-attachments/assets/dbedd4da-6518-4271-a96b-cb77fbdc76bc" />
+
 ```
 
 Recommended screenshots are the initial tree view, a selected node with its details/actions, and the tree after an edit or child deletion. These should be replaced with actual captures from the frontend project.
