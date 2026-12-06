@@ -1,84 +1,418 @@
-# B-tree Frontend Integration Guide
+# B-Tree Microservice
 
-This README documents the B-tree UI's expected behavior and the backend API contract available in this repository. **This repository currently contains the Express/Neo4j backend only**; it does not include frontend source code or UI screenshot assets. The interaction flow below is therefore an integration guide based on the implemented API, not a verified description of an existing UI.
+## Microservice Purpose
 
-## UI screenshots
+`btree-server` is a REST microservice that manages a binary-tree data structure in a Neo4j graph database and exposes it to client applications through JSON APIs.
 
-No frontend screenshots are present in this repository, so real UI screenshots cannot be embedded yet. Add screenshots captured from the running frontend under `docs/screenshots/` and link them here, for example:
+The service is intended for applications that need to:
 
-```md
-<img width="2930" height="1238" alt="image" src="https://github.com/user-attachments/assets/dbedd4da-6518-4271-a96b-cb77fbdc76bc" />
+- Store tree nodes and `LEFT`, `RIGHT`, or `PARENT_OF` relationships in Neo4j.
+- Retrieve a shallow view or a complete nested tree.
+- Update node values and indexes.
+- Insert intermediate nodes between existing parent and child nodes.
+- Delete left or right children while preserving or reattaching the remaining subtree.
+- Act as the backend for a binary-tree viewer or editor.
 
+The server is built with Node.js, Express, CORS, and the official Neo4j JavaScript driver.
+
+## API Reference
+
+The server listens on port `3005` by default. Set `PORT` to change it.
+
+### Fetch a Nested Tree
+
+```http
+GET /api/btree/nested?rootId=<nodeId>
 ```
 
-Recommended screenshots are the initial tree view, a selected node with its details/actions, and the tree after an edit or child deletion. These should be replaced with actual captures from the frontend project.
+Returns the complete tree below `rootId` in a frontend-friendly nested shape:
 
-## Expected UI behavior
-
-The API supports a frontend that can:
-
-1. Load and render a nested binary tree, showing each node's value and identifier and its left/right children.
-2. Retrieve a node's child relationships or the root tree when needed.
-3. Update a node's value and/or index and reflect the returned node data in the view.
-4. Insert an intermediary node between an existing parent and child.
-5. Delete a selected parent's immediate left or right child. The backend removes that child and either promotes its sole child or reconnects its left/right subtrees when both exist.
-6. Optionally request creation of a sample tree. The route exists, but its implementation in the current source is a placeholder and should not be treated as functional until completed.
-
-After a successful mutation, the frontend should refresh the affected tree data (for example, by requesting the nested tree again) and show API validation or server errors to the user. The backend does not expose a general-purpose insert-value/search operation in the current implementation.
-
-## Backend API reference
-
-The server listens on port `3005` by default (`PORT` can override it). Requests and responses use JSON where applicable. The routes below are implemented in `server.js`.
-
-| Method | Endpoint | Purpose |
-| --- | --- | --- |
-| `GET` | `/api/btree/nested?rootId=<id>` | Returns a recursive tree rooted at `rootId` in a frontend-friendly shape: `{ value, nodeId, index, left, right }`. Defaults to `node_49` if `rootId` is omitted. Returns `404` if the root is not found. |
-| `GET` | `/api/btree/tree` | Returns the root node with ID `rootTree` and its immediate children. This is a shallow root lookup, not the recursive tree endpoint. Returns `404` if the tree is not found. |
-| `GET` | `/api/btree/node/:nodeId` | Returns one node's properties and its immediate outgoing child relationships. Returns `404` if the node does not exist. |
-| `POST` | `/api/btree/create-sample` | Intended to create a sample tree. **Currently a stub**: the route contains a placeholder comment rather than the sample-tree implementation. |
-| `PUT` | `/api/btree/node/:nodeId/update` | Updates the node's `value`, `index`, or both. Send JSON such as `{"value":"new value","index":2}`. Returns `{ success, node }`; returns `400` if neither field is supplied, `404` if the node is missing, or `500` on a server/database error. |
-| `POST` | `/api/btree/node/create` | Inserts an intermediary node on an existing parent-child relationship. Required JSON fields: `parentId` and `childId`; optional fields: `intermediaryId`, `value`, and `index`. Returns `201` with the inserted node and relationship type. Supports existing `LEFT`, `RIGHT`, or `PARENT_OF` relationships. |
-| `POST` | `/api/btree/:parentId/delete-child` | Deletes the immediate child specified by JSON `{"side":"left"}` or `{"side":"right"}`. A leaf child is removed; a child with one descendant promotes that descendant; with two descendants the subtrees are reattached. Returns `{ success, parentId, side, childId }` when successful. Invalid side values return `400`; missing parent/child cases return `404`. |
-
-### Example requests
-
-Fetch a nested tree:
-
-```bash
-curl 'http://localhost:3005/api/btree/nested?rootId=node_49'
+```json
+{
+  "value": "AA7CE2",
+  "nodeId": "node_49",
+  "index": 0,
+  "left": null,
+  "right": null
+}
 ```
 
-Update a node:
+- `rootId` is optional and defaults to `node_49`.
+- Traverses `LEFT` and `RIGHT` relationships.
+- Returns `404` if the root node cannot be found.
+- Returns `500` for Neo4j or server errors.
+
+Example:
 
 ```bash
-curl -X PUT 'http://localhost:3005/api/btree/node/node_49/update' \
-  -H 'Content-Type: application/json' \
-  -d '{"value":"Updated value","index":1}'
+curl "http://localhost:3005/api/btree/nested?rootId=node_49"
 ```
 
-Insert an intermediary node between existing nodes:
+### Fetch the Root and Immediate Children
 
-```bash
-curl -X POST 'http://localhost:3005/api/btree/node/create' \
-  -H 'Content-Type: application/json' \
-  -d '{"parentId":"parent-id","childId":"child-id","value":"New node"}'
+```http
+GET /api/btree/tree
 ```
 
-Delete a parent's left child:
+Queries the node identified by `id: rootTree` and returns that root together with its immediate children.
+
+```json
+{
+  "root": { "id": "rootTree", "value": "Root", "index": 0 },
+  "children": []
+}
+```
+
+- Returns `404` when `rootTree` does not exist.
+- This endpoint is a shallow lookup, not a recursive tree response.
+
+### Fetch a Single Node
+
+```http
+GET /api/btree/node/:nodeId
+```
+
+Returns a node's properties and its immediate outgoing child relationships.
+
+```json
+{
+  "node": { "id": "node_49", "value": "AA7CE2", "index": 0 },
+  "children": [
+    {
+      "relation": "LEFT",
+      "child": { "id": "node_50", "value": "BFEF07", "index": 1 }
+    }
+  ]
+}
+```
+
+- Returns `404` when the node cannot be found.
+
+### Update a Node
+
+```http
+PUT /api/btree/node/:nodeId/update
+Content-Type: application/json
+```
+
+Request body:
+
+```json
+{
+  "value": "Updated value",
+  "index": 2
+}
+```
+
+At least one of `value` or `index` is required.
+
+- Updates only the properties supplied in the request.
+- Returns the updated node.
+- Returns `400` when neither property is supplied.
+- Returns `404` when the node cannot be found.
+
+Example:
 
 ```bash
-curl -X POST 'http://localhost:3005/api/btree/parent-id/delete-child' \
-  -H 'Content-Type: application/json' \
+curl -X PUT "http://localhost:3005/api/btree/node/node_49/update" \
+  -H "Content-Type: application/json" \
+  -d '{"value":"Updated value","index":2}'
+```
+
+### Insert an Intermediate Node
+
+```http
+POST /api/btree/node/create
+Content-Type: application/json
+```
+
+Request body:
+
+```json
+{
+  "parentId": "node_49",
+  "childId": "node_50",
+  "intermediaryId": "node_new",
+  "value": "New node",
+  "index": 1
+}
+```
+
+The service finds the existing relationship between `parentId` and `childId`, removes it, creates the new node, and recreates the relationship on both sides.
+
+- `parentId` and `childId` are required.
+- `intermediaryId` is optional; the service generates an ID when omitted.
+- Supported relationship types are `LEFT`, `RIGHT`, and `PARENT_OF`.
+- Returns `201` with the inserted node and relationship type.
+- Returns `404` when no parent-child relationship exists.
+
+Example:
+
+```bash
+curl -X POST "http://localhost:3005/api/btree/node/create" \
+  -H "Content-Type: application/json" \
+  -d '{"parentId":"node_49","childId":"node_50","value":"New node","index":1}'
+```
+
+### Delete an Immediate Child
+
+```http
+POST /api/btree/:parentId/delete-child
+Content-Type: application/json
+```
+
+Request body:
+
+```json
+{
+  "side": "left"
+}
+```
+
+The `side` value must be `left` or `right`.
+
+Deletion behavior depends on the removed child:
+
+- **No children:** the child is deleted directly.
+- **One child:** the remaining child is promoted into the deleted child's position.
+- **Two children:** the two subtrees are reconnected according to left or right deletion rules.
+
+Success response:
+
+```json
+{
+  "success": true,
+  "parentId": "node_49",
+  "side": "left",
+  "childId": "node_50"
+}
+```
+
+- Returns `400` for an invalid side or missing URL parameter.
+- Returns `404` when the parent or requested child is missing.
+- Returns `500` when database modification fails.
+
+Example:
+
+```bash
+curl -X POST "http://localhost:3005/api/btree/node_49/delete-child" \
+  -H "Content-Type: application/json" \
   -d '{"side":"left"}'
 ```
 
-## Frontend/backend connection notes
+### Create a Sample Tree
 
-- The backend enables CORS for `http://localhost:3000` in the current source. Configure the frontend to use that origin or update the backend CORS configuration to match the frontend's actual development origin.
-- The API base URL in local development is `http://localhost:3005` unless `PORT` is changed.
-- The backend uses Neo4j. Configure `NEO4J_URI`, `NEO4J_USER`, and `NEO4J_PASSWORD` for the database connection.
-- Error responses generally include an `error` or `message` field; the child-delete route returns `{ success: false, error }` for failures.
+```http
+POST /api/btree/create-sample
+```
 
-## Scope and limitations
+This route is currently a placeholder. It opens a Neo4j session and reserves the request for future sample-tree generation, but the implementation is not complete.
 
-This documentation reflects the routes currently implemented in `server.js`. There is no frontend source, UI behavior implementation, or screenshot capture in this repository, so the exact layout, controls, and visual design remain to be documented from the frontend project itself. The sample-tree endpoint is currently incomplete.
+## Neo4j Integration
+
+The service uses `neo4j-driver` to connect to Neo4j over the Bolt protocol.
+
+Default connection:
+
+- URI: `bolt://localhost:7687`
+- User: `neo4j`
+- Password: `anujIN123` unless overridden
+- Database: Neo4j's configured default database
+
+The connection is created once when `server.js` starts:
+
+```javascript
+const driver = neo4j.driver(
+  process.env.NEO4J_URI || 'bolt://localhost:7687',
+  neo4j.auth.basic(
+    process.env.NEO4J_USER || 'neo4j',
+    process.env.NEO4J_PASSWORD || 'anujIN123'
+  )
+);
+```
+
+Nodes use the `TreeNode` label and contain these properties:
+
+- `id`: unique string identifier
+- `value`: displayed node value
+- `index`: numeric tree position or sort index
+
+Relationships represent tree structure:
+
+- `LEFT`
+- `RIGHT`
+- `PARENT_OF`
+
+The API creates a Neo4j session for each operation and closes it in a `finally` block. Child deletion uses a Neo4j transaction so relationship changes and node deletion are committed together.
+
+## Neo4j CRUD Query Examples
+
+Use the following Cypher examples in Neo4j Browser or Cypher Shell.
+
+### Create a Node
+
+```cypher
+CREATE (n:TreeNode {
+  id: 'node_49',
+  value: 'AA7CE2',
+  index: 0
+})
+RETURN n;
+```
+
+Create a left child:
+
+```cypher
+MATCH (parent:TreeNode {id: 'node_49'})
+CREATE (child:TreeNode {
+  id: 'node_50',
+  value: 'BFEF07',
+  index: 1
+})
+CREATE (parent)-[:LEFT]->(child)
+RETURN parent, child;
+```
+
+Create a right child:
+
+```cypher
+MATCH (parent:TreeNode {id: 'node_49'})
+CREATE (child:TreeNode {
+  id: 'node_51',
+  value: '7D706C',
+  index: 2
+})
+CREATE (parent)-[:RIGHT]->(child)
+RETURN parent, child;
+```
+
+### Read Nodes
+
+Find a node by ID:
+
+```cypher
+MATCH (n:TreeNode {id: 'node_49'})
+RETURN n;
+```
+
+Find immediate children and relationship types:
+
+```cypher
+MATCH (n:TreeNode {id: 'node_49'})-[r]->(child:TreeNode)
+RETURN n, type(r) AS relationshipType, child
+ORDER BY relationshipType;
+```
+
+Find the complete tree below a root:
+
+```cypher
+MATCH (root:TreeNode {id: 'node_49'})
+MATCH (root)-[:LEFT|RIGHT*0..]->(node:TreeNode)
+RETURN DISTINCT node;
+```
+
+### Update a Node
+
+Update both value and index:
+
+```cypher
+MATCH (n:TreeNode {id: 'node_49'})
+SET n.value = 'Updated value',
+    n.index = 2
+RETURN n;
+```
+
+Update only the value:
+
+```cypher
+MATCH (n:TreeNode {id: 'node_49'})
+SET n.value = 'B-Tree Root'
+RETURN n;
+```
+
+### Insert an Intermediate Node
+
+Replace an existing relationship with a node in the middle:
+
+```cypher
+MATCH (parent:TreeNode {id: 'node_49'})-[oldRel:LEFT]->
+      (child:TreeNode {id: 'node_50'})
+CREATE (middle:TreeNode {
+  id: 'node_new',
+  value: 'New node',
+  index: 1
+})
+DELETE oldRel
+CREATE (parent)-[:LEFT]->(middle)
+CREATE (middle)-[:LEFT]->(child)
+RETURN parent, middle, child;
+```
+
+### Delete a Relationship
+
+Delete a left-child relationship without deleting the child:
+
+```cypher
+MATCH (parent:TreeNode {id: 'node_49'})-[r:LEFT]->
+      (child:TreeNode {id: 'node_50'})
+DELETE r
+RETURN parent, child;
+```
+
+Detach and delete a node and its remaining outgoing relationships:
+
+```cypher
+MATCH (n:TreeNode {id: 'node_50'})
+DETACH DELETE n;
+```
+
+Delete a node only after checking that it has no outgoing children:
+
+```cypher
+MATCH (n:TreeNode {id: 'node_50'})
+WHERE NOT (n)-[:LEFT|RIGHT]->(:TreeNode)
+DETACH DELETE n;
+```
+
+## Setup and Run
+
+Install dependencies:
+
+```bash
+npm install
+```
+
+Set Neo4j environment variables:
+
+```bash
+export NEO4J_URI="bolt://localhost:7687"
+export NEO4J_USER="neo4j"
+export NEO4J_PASSWORD="your-password"
+export PORT=3005
+```
+
+Start the server:
+
+```bash
+node server.js
+```
+
+The service will listen on `http://localhost:3005` by default.
+
+## CORS and Frontend Integration
+
+The server currently allows requests from:
+
+```text
+http://localhost:3000
+```
+
+If the frontend runs on another origin, update the `origin` value in `server.js` or use an environment-driven CORS configuration.
+
+## Known Limitations
+
+- `/api/btree/create-sample` is a placeholder route and does not yet create sample data.
+- The implementation mixes `LEFT`/`RIGHT` traversal with limited `PARENT_OF` support.
+- Neo4j credentials include a fallback password in source code and should be replaced with environment variables or a secrets manager.
+- The `main` endpoint and other routes use Neo4j's default database; explicit database selection is not configured.
+- Delete and reparent behavior should be covered with integration tests before production use.
